@@ -82,6 +82,8 @@ static int s_active_base_stage = 0;  /* 0/1/2 (escalates at 180s -> Hyper Hexago
 static u32 s_stage_timer = 0;        /* exact binary [game+0x2894]: starts 0/3600, -=7200 on escalation! */
 static bool s_stage_escalated = false;
 static bool s_void_triggered = false;
+static int  s_void_escape_state = 0; /* [game+0x5454]: 0=off, 1=pending Void escape (1st normal Hexagonest win), 2=active Void escape */
+static bool s_void_wave_spawned = false;
 static bool s_lane_swap = false;     /* [game+0x53fc]: alternating lane flip every 45f */
 static int s_center_r = BASE_INNER_R;/* exact PC world units: 40 gameplay -> 320 Game Over */
 static int s_beat_pulse = 0;         /* exact binary beat_pulse (0..60) from music envelope */
@@ -130,6 +132,7 @@ static bool s_new_best_chime = false;
 static bool s_input_lock = false;
 static bool s_unlocked_msg = false;
 static bool s_won_60s = false;
+static bool s_rank6_triggered = false;
 
 /* Exact morphing state machine (morph-hud-exact-spec.md §1.1):
  * morph_state: 0=idle, 1=shrink(6->5/5->4), 2=grow-init, 3=grow, 4=go-grow-init, 5=go-grow
@@ -593,6 +596,8 @@ static void reset_round(bool is_retry) {
     s_stage_timer = g_stages[s_stage].is_hyper ? 3600u : 0u;
     s_stage_escalated = false;
     s_void_triggered = false;
+    s_void_escape_state = 0;
+    s_void_wave_spawned = false;
     s_lane_swap = (s_active_base_stage != 0); /* OFF on Hexagon/Hyper Hex, ON on Hexagoner/Hexagonest! */
     s_survive_frames = 0;
     s_stage_best_rank = get_rank_for_frames(g_save.best_frames[s_stage]);
@@ -611,6 +616,7 @@ static void reset_round(bool is_retry) {
     s_new_best_chime = false;
     s_unlocked_msg = false;
     s_won_60s = false;
+    s_rank6_triggered = false;
     s_win_flag = 0;
     s_win_lockout_timer = 0;
     s_death_is_suicide = false;
@@ -694,8 +700,36 @@ void game_init(void) {
     pal_apply_title_gray();
 }
 
+/* Exact Void transition from original binary (0x472c8f..0x472d0b & 0x472285..0x47230b):
+ * - Smooth changepal(30) crossfade masked by 10-frame white flashlight()
+ * - zoom_state = 1, morph_cooldown = 180 (3s pause), rot_mode = 8 or 9 (upright 30 deg)
+ * - clears all walls and starts music4 (NO solid ring unless Void Escape spawns wave 1000!) */
+static void enter_void(bool is_escape) {
+    s_void_triggered = true;
+    pal_change(30);
+    s_zoom_state = 1;
+    s_morph_cooldown = 180;
+    s_flashlight_timer = 10;
+    s_spinburst_state = 0;
+    s_rot_mode = 8 + rng_range(2);
+    waves_clear_all();
+    audio_play_music(4, 0, true);
+    if (is_escape) {
+        s_void_escape_state = 2;
+        s_void_wave_spawned = false;
+        s_wall_speed_raw = 15;
+    }
+}
+
 static void trigger_death(bool is_suicide) {
     if (s_state != STATE_PLAYING) return;
+    /* Exact binary (0x471598 -> 0x472285): hitting a wall after beating normal Hexagonest
+     * for the first time warps you into the Void Escape instead of killing you! */
+    if (!is_suicide && s_void_escape_state == 1) {
+        enter_void(true);
+        return;
+    }
+    s_void_escape_state = 0;
     s_player_alive = false;
     s_state = STATE_DYING;
     s_death_timer = 1;
@@ -727,6 +761,7 @@ static void trigger_death(bool is_suicide) {
 
 static void trigger_win(void) {
     s_won_60s = true;
+    bool was_won = (g_save.best_frames[s_stage] >= (60u * 60u));
     if (s_survive_frames > g_save.best_frames[s_stage]) {
         g_save.best_frames[s_stage] = s_survive_frames;
         s_new_best = true;
@@ -736,25 +771,19 @@ static void trigger_win(void) {
         g_save.unlocked_hyper[s_stage] = 1;
         s_unlocked_msg = true;
     }
-    if (s_stage == STAGE_HYPER_HEXAGONEST) {
-        /* Exact binary behavior: B&W climax + music4 + solid 6-lane wall -> death -> secretending!
-         * Apply PAL 30 immediately and lock camera cleanly upright during the 10-frame white flash! */
-        g_save.ending_seen = 1;
-        s_win_flag = 3;
-        sram_save();
-        pal_set(30, true);
-        s_zoom_state = 1;
-        s_morph_cooldown = 180;
-        s_flashlight_timer = 10;
-        s_spinburst_state = 0;
-        s_rot_mode = 8;
-        s_world_angle_q8 = (43 << 8);
-        waves_clear_all();
-        audio_play_music(4, 0, true);
-        waves_spawn_solid_ring(6, 4000, 200);
-        return;
+    /* Exact gameclass::winlevel() @ 0x446e20..0x446ec4:
+     * Only FIRST-TIME clears set win_flag (repeat clears leave win_flag == 0). */
+    if (!was_won) {
+        if (s_stage == STAGE_HYPER_HEXAGONEST) {
+            g_save.ending_seen = 1;
+            s_win_flag = 3; /* Dying in the Void launches secretending() */
+        } else if (s_stage == STAGE_HEXAGONEST) {
+            s_win_flag = 2;          /* GAME COMPLETE */
+            s_void_escape_state = 1; /* Next wall hit warps into Void Escape (wave 1000) */
+        } else {
+            s_win_flag = 1;          /* LEVEL COMPLETE */
+        }
     }
-    /* Beating 60s on stages 0..4 unlocks Hyper & smoothly crossfades (NO flash — exact gameclass::winlevel!) */
     sram_save();
 }
 
@@ -868,24 +897,33 @@ static void update_walls_and_collision(void) {
     /* While morph_cooldown > 0: FREEZE ALL WALL MOVEMENT AND PAUSE WAVE SPAWNS! */
     bool frozen = (s_morph_cooldown > 0);
     if (!frozen) {
-        int eff_stage = (s_stage_escalated || g_stages[s_stage].is_hyper)
-                        ? (s_active_base_stage + 3) : s_active_base_stage;
-        u32 wave_t = (s_stage_timer >= 3600u && (s_stage_escalated || g_stages[s_stage].is_hyper))
-                     ? (s_stage_timer - 3600u) : s_stage_timer;
-        waves_update(eff_stage, &s_wall_speed_raw, &s_rot_mode, wave_t);
-        if (waves_consume_spinburst()) {
-            s_spinburst_state = 1;
+        if (s_void_escape_state == 2) {
+            /* Exact Void Escape (0x471297, 0x47222a -> 0x42eec0): slow closing 6-lane wall (wave 1000) */
+            s_wall_speed_raw = 15;
+            if (!s_void_wave_spawned) {
+                s_void_wave_spawned = true;
+                waves_spawn_solid_ring(6, 4000, 5000);
+            }
+        } else {
+            int eff_stage = (s_stage_escalated || g_stages[s_stage].is_hyper)
+                            ? (s_active_base_stage + 3) : s_active_base_stage;
+            u32 wave_t = (s_stage_timer >= 3600u && (s_stage_escalated || g_stages[s_stage].is_hyper))
+                         ? (s_stage_timer - 3600u) : s_stage_timer;
+            waves_update(eff_stage, &s_wall_speed_raw, &s_rot_mode, wave_t);
+            if (waves_consume_spinburst()) {
+                s_spinburst_state = 1;
+            }
+            if (waves_consume_zoom_pulse()) {
+                s_zoom_state = 1;
+            }
+            if (waves_consume_sway() && s_sway_state == 0) {
+                s_sway_state = 1 + rng_range(2);
+            }
+            if (waves_consume_rot_flip()) {
+                if (s_beat_pulse < 12) s_beat_pulse = 12;
+            }
+            s_sides = waves_get_sides();
         }
-        if (waves_consume_zoom_pulse()) {
-            s_zoom_state = 1;
-        }
-        if (waves_consume_sway() && s_sway_state == 0) {
-            s_sway_state = 1 + rng_range(2);
-        }
-        if (waves_consume_rot_flip()) {
-            if (s_beat_pulse < 12) s_beat_pulse = 12;
-        }
-        s_sides = waves_get_sides();
     }
 
     int cur_side = angle_to_side(s_player_angle_q8 >> 8, s_sides);
@@ -1534,8 +1572,10 @@ void game_update(u16 keys_held, u16 keys_down) {
         }
 
         case STATE_PLAYING: {
-            s_survive_frames++;
-            s_stage_timer++;
+            if (s_void_escape_state <= 1) {
+                s_survive_frames++;
+                s_stage_timer++;
+            }
 
             /* Exact binary start zoom-in: center_r shrinks 320 -> 40 at -20/frame! */
             if (s_center_r > BASE_INNER_R) {
@@ -1594,6 +1634,7 @@ void game_update(u16 keys_held, u16 keys_down) {
                         s_spinburst_state = 0;
                         s_spinburst_t = 0;
                         waves_escalate_to_hyper(1);
+                        s_rot_mode = waves_get_rot_mode();
                         s_wall_speed_raw = 33;
                         s_lane_swap = true;
                         s_flashlight_timer = 5;
@@ -1621,6 +1662,7 @@ void game_update(u16 keys_held, u16 keys_down) {
                         s_spinburst_state = 0;
                         s_spinburst_t = 0;
                         waves_escalate_to_hyper(2);
+                        s_rot_mode = waves_get_rot_mode();
                         s_wall_speed_raw = 40;
                         s_lane_swap = true;
                         s_flashlight_timer = 5;
@@ -1634,23 +1676,14 @@ void game_update(u16 keys_held, u16 keys_down) {
                         pal_change(6);
                     }
                 } else {
-                    if (s_stage_timer > 7200u && !s_void_triggered) {
-                        s_void_triggered = true;
-                        pal_set(30, true);
-                        s_zoom_state = 1;
-                        s_morph_cooldown = 180;
-                        s_flashlight_timer = 10;
-                        s_spinburst_state = 0;
-                        s_rot_mode = 8;
-                        s_world_angle_q8 = (43 << 8);
-                        waves_clear_all();
-                        audio_play_music(4, 0, true);
-                    } else if (s_stage_timer > 3600u && curp >= 10 && cpst == 0) {
+                    if (s_stage_timer > 7200u && !s_void_triggered && curp != 30 && cpst == 0) {
+                        enter_void(false);
+                    } else if (s_stage_timer > 3600u && !s_void_triggered && s_void_escape_state <= 1 &&
+                               curp >= 10 && curp <= 15 && cpst == 0) {
                         pal_change(9);
-                        s_zoom_state = 1;
-                        s_spinburst_state = 1; /* Exact binary 0x473162 */
-                    } else if (s_stage_timer <= 3600u && s_survive_frames > 0 &&
-                               (s_survive_frames % 120u) == 0 && cpst == 0) {
+                        s_zoom_state = 1; /* Exact binary 0x473153 (superhex+0x53f8 = game+0x53e0) */
+                    } else if (s_stage_timer < 3600u && !s_void_triggered && s_void_escape_state == 0 &&
+                               s_survive_frames > 0 && (s_survive_frames % 120u) == 0 && cpst == 0) {
                         if (curp >= 10 && curp <= 15) {
                             pal_change(10 + ((curp - 9) % 6));
                         }
@@ -1661,7 +1694,7 @@ void game_update(u16 keys_held, u16 keys_down) {
             update_rotation_and_camera(s_active_base_stage, true);
             update_walls_and_collision();
 
-            if (s_state == STATE_PLAYING) {
+            if (s_state == STATE_PLAYING && s_void_escape_state <= 1) {
                 /* Exact mid-run NEW RECORD double-chime (excellent.ogg + start.ogg) + 45f banner */
                 if (!s_new_best_chime && g_save.best_frames[s_stage] > 0 &&
                     s_survive_frames > g_save.best_frames[s_stage]) {
@@ -1688,6 +1721,16 @@ void game_update(u16 keys_held, u16 keys_down) {
                     if (rank == 5 && !s_won_60s) {
                         trigger_win();
                     }
+                } else if (!s_rank6_triggered && s_survive_frames >= 7200u && s_last_rank == 5) {
+                    /* Exact Rank-Up 6 / 120s milestone (0x473b07..0x473b52): rankup + awesome! */
+                    s_rank6_triggered = true;
+                    if (s_stage_best_rank <= 4) {
+                        s_levelup_banner_timer = 90;
+                        s_hud_slide_anim = 30;
+                    }
+                    s_beat_pulse = 25;
+                    audio_play_sfx_priority(SFX_RANKUP, 0);
+                    audio_play_sfx_priority(SFX_AWESOME, 1);
                 }
             }
 
@@ -2442,6 +2485,33 @@ void game_render(void) {
 
             obj_text_small(3, 3 - sy, "L - HIGH SCORES", go_tab_bank);
             obj_text_small_right(237, 3 - sy, "B - SELECT", go_tab_bank);
+
+            /* Exact win_flag celebration banner (0x44f0a6..0x44f161, 0x451a80..0x451fc3).
+             * Drawn with fb_text_small_center on the solid black box to save ~53 OAM sprites
+             * so the 128-sprite hardware limit NEVER clips "PRESS A TO RETRY"! */
+            if (s_win_flag == 1 || s_win_flag == 2) {
+                u8 c_col = ((s_frame_counter >> 2) & 1) ? COL_WHITE : COL_WALL;
+                if (s_win_flag == 1) {
+                    fb_fill_rect(12, 16 - sy, 227, 45 - sy, COL_BLACK);
+                    fb_text_small_center(CENTER_X, 18 - sy, "CONGRATULATIONS", c_col, 1);
+                    fb_text_small_center(CENTER_X, 27 - sy, "LEVEL COMPLETE", COL_WHITE, 1);
+                    if (!st->is_hyper) {
+                        fb_text_small_center(CENTER_X, 36 - sy, "A NEW HYPER MODE IS AVAILABLE", COL_WHITE, 1);
+                    } else {
+                        int sides_done = 0;
+                        for (int i = 0; i < STAGE_COUNT; i++) {
+                            if (g_save.best_frames[i] >= 3600u) sides_done++;
+                        }
+                        char sbuf[24] = "0/6 SIDES COMPLETE";
+                        sbuf[0] = (char)('0' + sides_done);
+                        fb_text_small_center(CENTER_X, 36 - sy, sbuf, COL_WHITE, 1);
+                    }
+                } else {
+                    fb_fill_rect(36, 16 - sy, 203, 45 - sy, COL_BLACK);
+                    fb_text_small_center(CENTER_X, 20 - sy, "CONGRATULATIONS", c_col, 1);
+                    fb_text_small_center(CENTER_X, 32 - sy, "GAME COMPLETE", COL_WHITE, 1);
+                }
+            }
 
             /* Left panel text + crisp well-spaced rotating drawlevel() icon (Steam 2eb71d17!) */
             char lvl_buf[12] = { 'L','E','V','E','L',' ',(char)('1' + s_last_rank),'\0' };

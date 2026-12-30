@@ -85,6 +85,7 @@ void waves_spawn_solid_ring(int sides, s32 dist_raw, s32 width_raw);
 int  waves_get_sides(void);
 void waves_set_sides(int sides);
 int  waves_get_wave_index(void);
+int  waves_get_rot_mode(void);
 bool waves_consume_spinburst(void);
 bool waves_consume_zoom_pulse(void);
 bool waves_consume_sway(void);

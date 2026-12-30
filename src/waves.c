@@ -38,6 +38,7 @@ static int  s_wall_speed = 22;
 int  waves_get_sides(void)      { return s_sides; }
 void waves_set_sides(int sides) { s_sides = sides; }
 int  waves_get_wave_index(void) { return s_wave_index; }
+int  waves_get_rot_mode(void)   { return s_rot_mode; }
 
 bool waves_consume_spinburst(void) {
     bool v = s_spinburst_trig;
