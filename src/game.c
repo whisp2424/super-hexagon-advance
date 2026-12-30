@@ -1842,6 +1842,41 @@ void game_update(u16 keys_held, u16 keys_down) {
 
             pal_apply_with_t(255 - s_glow);
 
+            /* Exact celebration lockout & confirm (0x46d350 -> 0x46d9f0 / 0x46df68):
+             * When win_flag > 0, wait 60f (1.0s), then A/START returns to Stage Select
+             * (never retries or opens High Scores from the celebration screen!). */
+            if (s_win_flag > 0) {
+                if (s_win_lockout_timer < 60) {
+                    s_win_lockout_timer++;
+                } else if (keys_down & (KEY_START | KEY_A)) {
+                    int prev_win = s_win_flag;
+                    s_win_flag = 0;
+                    s_win_lockout_timer = 0;
+                    if (prev_win == 1 && !g_stages[s_stage].is_hyper && (s_stage + 3) < STAGE_COUNT) {
+                        s_stage += 3; /* Focus newly unlocked Hyper stage (lastunlocked) */
+                    }
+                    audio_stop_music();
+                    s_state = STATE_SELECT;
+                    s_flashlight_timer = 5;
+                    s_sides = 6;
+                    waves_set_sides(6);
+                    s_side_shrink_q8 = 0;
+                    s_morph_state = 0;
+                    s_world_angle_q8 = 0;
+                    s_player_lean = 0;
+                    s_select_switch_timer = 0;
+                    s_select_enter_slide = 16;
+                    s_select_pal_timer = 0;
+                    s_zoom_state = 0;
+                    s_zoom_z_offset = 0;
+                    s_input_lock = true;
+                    if (stage_is_unlocked(s_stage)) pal_set(pal_stage_start_id(s_stage), true);
+                    else pal_apply_title_gray();
+                    audio_play_sfx_priority(SFX_RANKUP, 0);
+                }
+                break;
+            }
+
             if (keys_down & (KEY_START | KEY_A)) {
                 s_state = STATE_PLAYING;
                 reset_round(true);
@@ -2415,6 +2450,49 @@ void game_render(void) {
             fb_line(bl.x, bl.y, br.x, br.y, COL_WALL_HI);
             fb_line(br.x, br.y, tip.x, tip.y, COL_WALL_HI);
 
+            /* Exact binary celebration screen (drawgui_shapes @ 0x44b5cd, drawgui_text @ 0x44f0a6):
+             * When win_flag > 0, ONLY show the CONGRATULATIONS celebration screen —
+             * NEVER the normal Game Over panels! */
+            if (s_win_flag > 0) {
+                bool has_border = (st->base_stage == 1 && PAL_BG_MEM[COL_BG_DARK] == 0);
+                if (has_border) {
+                    fb_fill_rect(0, 44, SCREEN_W - 1, 101, COL_WALL);
+                }
+                fb_fill_rect(0, 45, SCREEN_W - 1, 100, COL_BLACK);
+
+                u16 blink_fg = ((s_frame_counter >> 2) & 1) ? rgb15(255, 255, 255) : rgb15(200, 200, 200);
+                obj_text_set_palbank(0, rgb15(255, 255, 255), rgb15(0, 0, 0));
+                obj_text_set_palbank(1, blink_fg, rgb15(0, 0, 0));
+
+                if (s_win_flag == 1) {
+                    obj_text_big_center(CENTER_X, 53, "CONGRATULATIONS", 1);
+                    obj_text_small_center(CENTER_X, 74, "LEVEL COMPLETE", 0);
+                    if (!st->is_hyper) {
+                        obj_text_small_center(CENTER_X, 86, "A NEW HYPER MODE IS AVAILABLE", 0);
+                    } else {
+                        int sides_done = 0;
+                        for (int i = 0; i < STAGE_COUNT; i++) {
+                            if (g_save.best_frames[i] >= 3600u) sides_done++;
+                        }
+                        char sbuf[24] = "0/6 SIDES COMPLETE";
+                        sbuf[0] = (char)('0' + sides_done);
+                        obj_text_small_center(CENTER_X, 86, sbuf, 0);
+                    }
+                } else {
+                    obj_text_big_center(CENTER_X, 54, "CONGRATULATIONS", 1);
+                    obj_text_big_center(CENTER_X, 76, "GAME COMPLETE", 0);
+                }
+
+                if (s_win_lockout_timer >= 60) {
+                    if (has_border) {
+                        fb_fill_htrap(142, SCREEN_H - 1, 51, 42, 189, 198, COL_WALL);
+                    }
+                    fb_fill_htrap(143, SCREEN_H - 1, 52, 44, 188, 196, COL_BLACK);
+                    obj_text_small_center(CENTER_X, 148, "PRESS A TO CONTINUE", 0);
+                }
+                break;
+            }
+
             /* Exact horizontal/vertical slide-in over 10 frames (ui_slide: 10 -> 0) */
             int sl = s_gameover_slide;
             int sx = sl * 12; /* left panels slide -sx, right panels slide +sx */
@@ -2485,33 +2563,6 @@ void game_render(void) {
 
             obj_text_small(3, 3 - sy, "L - HIGH SCORES", go_tab_bank);
             obj_text_small_right(237, 3 - sy, "B - SELECT", go_tab_bank);
-
-            /* Exact win_flag celebration banner (0x44f0a6..0x44f161, 0x451a80..0x451fc3).
-             * Drawn with fb_text_small_center on the solid black box to save ~53 OAM sprites
-             * so the 128-sprite hardware limit NEVER clips "PRESS A TO RETRY"! */
-            if (s_win_flag == 1 || s_win_flag == 2) {
-                u8 c_col = ((s_frame_counter >> 2) & 1) ? COL_WHITE : COL_WALL;
-                if (s_win_flag == 1) {
-                    fb_fill_rect(12, 16 - sy, 227, 45 - sy, COL_BLACK);
-                    fb_text_small_center(CENTER_X, 18 - sy, "CONGRATULATIONS", c_col, 1);
-                    fb_text_small_center(CENTER_X, 27 - sy, "LEVEL COMPLETE", COL_WHITE, 1);
-                    if (!st->is_hyper) {
-                        fb_text_small_center(CENTER_X, 36 - sy, "A NEW HYPER MODE IS AVAILABLE", COL_WHITE, 1);
-                    } else {
-                        int sides_done = 0;
-                        for (int i = 0; i < STAGE_COUNT; i++) {
-                            if (g_save.best_frames[i] >= 3600u) sides_done++;
-                        }
-                        char sbuf[24] = "0/6 SIDES COMPLETE";
-                        sbuf[0] = (char)('0' + sides_done);
-                        fb_text_small_center(CENTER_X, 36 - sy, sbuf, COL_WHITE, 1);
-                    }
-                } else {
-                    fb_fill_rect(36, 16 - sy, 203, 45 - sy, COL_BLACK);
-                    fb_text_small_center(CENTER_X, 20 - sy, "CONGRATULATIONS", c_col, 1);
-                    fb_text_small_center(CENTER_X, 32 - sy, "GAME COMPLETE", COL_WHITE, 1);
-                }
-            }
 
             /* Left panel text + crisp well-spaced rotating drawlevel() icon (Steam 2eb71d17!) */
             char lvl_buf[12] = { 'L','E','V','E','L',' ',(char)('1' + s_last_rank),'\0' };
