@@ -1,6 +1,6 @@
 # AGENTS.md
 
-GBA port of Super Hexagon targeting 16.78 MHz ARM7TDMI, Mode 4 (240x160, 8bpp page-flipped), 60 Hz fixed step (280,896 cycles/frame), 32 MiB ROM budget.
+Super Hexagon Advance: GBA port of Super Hexagon targeting 16.78 MHz ARM7TDMI, Mode 4 (240x160, 8bpp page-flipped), 60 Hz fixed step (280,896 cycles/frame), 32 MiB ROM budget.
 
 ## Commands
 
