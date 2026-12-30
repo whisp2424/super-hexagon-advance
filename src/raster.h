@@ -50,9 +50,9 @@ typedef struct {
 
 /* Compact wall struct mirror for ARM IWRAM batch wall rasterizer */
 typedef struct {
-    s16 side;
     s32 dist;
     s32 width;
+    s16 side;
     u8  active;
 } WallRef;
 

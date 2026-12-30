@@ -156,12 +156,24 @@ def decode_audio_f32(
     return arr.tolist()
 
 
+def soft_limit_array(x, knee: float = 0.72, ceiling: float = 0.94):
+    """Transparent soft-knee limiter: completely linear below `knee`, smooth tanh rolloff to `ceiling`."""
+    ax = np.abs(x)
+    over = ax > knee
+    if not np.any(over):
+        return x
+    span = ceiling - knee
+    out = x.copy()
+    out[over] = np.sign(x[over]) * (knee + span * np.tanh((ax[over] - knee) / span))
+    return out
+
+
 def quantize_s8_pcm(
     samples, *, target_peak: float, max_gain: float, pad_to: int, seed: int,
-    forced_gain: float | None = None,
+    forced_gain: float | None = None, soft_knee: float | None = None,
 ) -> tuple[bytes, int, float, float]:
-    """Normalize cleanly, apply 2nd-order psychoacoustic error-feedback noise shaping
-    (pushes 8-bit quantization noise above ~9 kHz for sharper Game Boy highs), and pad.
+    """Normalize cleanly, apply optional transparent soft-knee limiter,
+    2nd-order psychoacoustic error-feedback noise shaping, and pad.
 
     Returns (pcm_bytes, orig_len, rms_norm, peak_norm).
     """
@@ -176,6 +188,8 @@ def quantize_s8_pcm(
             peak = float(np.max(np.abs(x)))
             gain = min(target_peak / peak, max_gain) if peak > 1e-6 else 1.0
         x = x * gain
+        if soft_knee is not None:
+            x = soft_limit_array(x, knee=soft_knee, ceiling=target_peak)
         # 2nd-order error-feedback noise shaping (1.35*e1 - 0.45*e2: rock-stable + sharp highs!)
         rng = np.random.default_rng(seed)
         scaled = (x * 125.0).astype(np.float64)
@@ -590,24 +604,31 @@ def extract_audio(data_dir: Path, out_dir: Path, repo_root: Path) -> dict[str, i
         stereo = decode_audio_f32(src, is_music=True, has_soxr=has_soxr, channels=2)
         left = stereo[:, 0]
         right = stereo[:, 1]
-        # Shared stereo gain so L/R panning balance is 100% preserved!
-        peak_lr = float(max(np.max(np.abs(left)), np.max(np.abs(right))))
-        shared_gain = min(0.94 / peak_lr, 2.5) if peak_lr > 1e-6 else 1.0
+        # Shared stereo gain matched to target RMS (-14.0 dBFS) with gentle soft-knee limiting
+        # so music1..4 stay loud, consistent, and preserve 100% of L/R panning balance!
+        left_c = left - float(np.mean(left))
+        right_c = right - float(np.mean(right))
+        rms_lr = float(np.sqrt(0.5 * (np.mean(left_c ** 2) + np.mean(right_c ** 2))))
+        peak_lr = float(max(np.max(np.abs(left_c)), np.max(np.abs(right_c))))
+        rms_gain = (0.20 / rms_lr) if rms_lr > 1e-6 else 1.0
+        shared_gain = min(rms_gain, 2.2) if peak_lr > 1e-6 else 1.0
         pcm_l, orig_len, rms_l, peak_l = quantize_s8_pcm(
-            left,
+            left_c,
             target_peak=0.94,
-            max_gain=2.5,
+            max_gain=2.2,
             pad_to=GBA_SAMPLES_PER_FRAME,
             seed=100 + idx * 2,
             forced_gain=shared_gain,
+            soft_knee=0.70,
         )
         pcm_r, _orig_r, rms_r, peak_r = quantize_s8_pcm(
-            right,
+            right_c,
             target_peak=0.94,
-            max_gain=2.5,
+            max_gain=2.2,
             pad_to=GBA_SAMPLES_PER_FRAME,
             seed=101 + idx * 2,
             forced_gain=shared_gain,
+            soft_knee=0.70,
         )
         out_l = audio_dir / f"music{idx}_l.pcm"
         out_r = audio_dir / f"music{idx}_r.pcm"
@@ -637,12 +658,22 @@ def extract_audio(data_dir: Path, out_dir: Path, repo_root: Path) -> dict[str, i
         stem = src.stem
         ident = c_ident(stem)
         raw = decode_audio_f32(src, is_music=False, has_soxr=has_soxr, channels=1)
+        # Preserve original PC relative SFX loudness instead of peak-boosting quiet clips
+        # (prevents rankup/start/die/menuselect from drowning out music or clipping the mixer).
+        raw_c = raw - float(np.mean(raw)) if np is not None else raw
+        sfx_gain = 0.88
+        if np is not None:
+            raw_pk = float(np.max(np.abs(raw_c))) if raw_c.size else 0.0
+            if raw_pk * sfx_gain > 0.82:
+                sfx_gain = 0.82 / raw_pk
         pcm, orig_len, rms, peak = quantize_s8_pcm(
-            raw,
-            target_peak=0.912,  # -0.8 dB headroom
-            max_gain=4.0,
+            raw_c,
+            target_peak=0.80,  # headroom for dual-SFX + music mixing without hard clipping
+            max_gain=1.0,
             pad_to=SFX_PAD_BYTES,
             seed=1000 + idx,
+            forced_gain=sfx_gain if np is not None else None,
+            soft_knee=0.66 if np is not None else None,
         )
         out_name = f"{stem}.pcm"
         out_path = audio_dir / out_name

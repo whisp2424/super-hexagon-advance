@@ -32,12 +32,46 @@ void video_set_obj_color(int idx, u16 bgr555) {
     PAL_OBJ_MEM[idx & 0xFF] = bgr555;
 }
 
+typedef struct {
+    s32 x_fp;
+    s32 slope_fp;
+    u32 c4_left;
+    u32 c4_right;
+} WedgeRay;
+
 extern void fill_words_arm(u32 *dst, u32 val, int words);
 extern void fill_span_fast_asm(u16 *row, int x0, int x1, u32 c4);
 extern void fill_span_noclip_asm(u16 *row, int x0, int x1, u32 c4);
 extern void fill_trap_arm(u8 *row, int count, s32 lx_fp, s32 l_dx,
                           s32 rx_fp, s32 r_dx, u32 c4);
+extern void fill_trap_noclip_arm(u8 *row, int count, s32 lx_fp, s32 l_dx,
+                                 s32 rx_fp, s32 r_dx, u32 c4);
+extern void fill_wedge_half_arm(u8 *row, int count, WedgeRay *rays,
+                                int n_rays, u32 fallback_c4);
 #define fill_span_fast fill_span_fast_asm
+
+static inline void emit_trap(u8 *row, int count, s32 lx_fp, s32 l_dx,
+                             s32 rx_fp, s32 r_dx, u32 c4) {
+    int lx0 = lx_fp >> 16;
+    int rx0 = rx_fp >> 16;
+    int last = count - 1;
+    int lx1 = (lx_fp + l_dx * last) >> 16;
+    int rx1 = (rx_fp + r_dx * last) >> 16;
+    if (lx0 > rx0 && lx1 > rx1) {
+        s32 t; int ti;
+        t = lx_fp; lx_fp = rx_fp; rx_fp = t;
+        t = l_dx;  l_dx  = r_dx;  r_dx  = t;
+        ti = lx0;  lx0   = rx0;   rx0   = ti;
+        ti = lx1;  lx1   = rx1;   rx1   = ti;
+    }
+    if (lx0 <= rx0 && lx1 <= rx1 &&
+        (unsigned)lx0 < SCREEN_W && (unsigned)rx0 < SCREEN_W &&
+        (unsigned)lx1 < SCREEN_W && (unsigned)rx1 < SCREEN_W) {
+        fill_trap_noclip_arm(row, count, lx_fp, l_dx, rx_fp, r_dx, c4);
+    } else {
+        fill_trap_arm(row, count, lx_fp, l_dx, rx_fp, r_dx, c4);
+    }
+}
 
 void fb_clear(u8 color) {
     u32 c = (u32)color;
@@ -107,12 +141,9 @@ IWRAM_CODE void fb_fill_rect(int x0, int y0, int x1, int y1, u8 color) {
 }
 
 /*
- * Fast ARM IWRAM convex polygon rasterizer (zero s64, zero division for dy <= 512!).
- * Uses inline fill_span_fast so adjacent triangles/quads never crack and stay locked at 60fps.
+ * Fast ARM IWRAM segment-based convex polygon rasterizer (zero s64, zero division for dy <= 512,
+ * zero span array clear, zero per-scanline function calls!).
  */
-IWRAM_BSS static s16 s_span_min[SCREEN_H];
-IWRAM_BSS static s16 s_span_max[SCREEN_H];
-
 static inline s32 fast_slope_fp(int dx, int dy) {
     if (dy <= 0) return 0;
     if (dy <= 512) {
@@ -126,56 +157,15 @@ static inline s32 fast_slope_fp(int dx, int dy) {
     return (dx * (s32)g_rcp_lut[dy]) >> s;
 }
 
-static inline void raster_edge_fast(int x0, int y0, int x1, int y1) {
-    if (y0 == y1) {
-        if ((unsigned)y0 < SCREEN_H) {
-            int lx = x0 < x1 ? x0 : x1;
-            int rx = x0 > x1 ? x0 : x1;
-            if (lx < s_span_min[y0]) s_span_min[y0] = (s16)lx;
-            if (rx > s_span_max[y0]) s_span_max[y0] = (s16)rx;
-        }
-        return;
-    }
-
-    if (y0 > y1) {
-        int t;
-        t = x0; x0 = x1; x1 = t;
-        t = y0; y0 = y1; y1 = t;
-    }
-
-    if (y1 < 0 || y0 >= SCREEN_H) return;
-
-    int dy = y1 - y0;
-    s32 dx_fp = fast_slope_fp(x1 - x0, dy);
-
-    s32 x_fp = (x0 << 16) + 0x8000;
-    int ys = y0;
-    int ye = y1;
-
-    if (ys < 0) {
-        x_fp += dx_fp * (-ys);
-        ys = 0;
-    }
-    if (ye >= SCREEN_H) {
-        ye = SCREEN_H - 1;
-    }
-
-    for (int y = ys; y <= ye; y++) {
-        int x = x_fp >> 16;
-        if (x < s_span_min[y]) s_span_min[y] = (s16)x;
-        if (x > s_span_max[y]) s_span_max[y] = (s16)x;
-        x_fp += dx_fp;
-    }
-}
-
 IWRAM_CODE void fb_fill_convex_poly(const Pt2D *pts, int count, u8 color) {
     if (count < 3) return;
 
     int py_min = pts[0].y, py_max = pts[0].y;
     int px_min = pts[0].x, px_max = pts[0].x;
+    int top = 0;
     for (int i = 1; i < count; i++) {
         int x = pts[i].x, y = pts[i].y;
-        if (y < py_min) py_min = y;
+        if (y < py_min) { py_min = y; top = i; }
         if (y > py_max) py_max = y;
         if (x < px_min) px_min = x;
         if (x > px_max) px_max = x;
@@ -183,30 +173,80 @@ IWRAM_CODE void fb_fill_convex_poly(const Pt2D *pts, int count, u8 color) {
 
     if (py_max < 0 || py_min >= SCREEN_H || px_max < 0 || px_min >= SCREEN_W) return;
 
-    if (py_min < 0) py_min = 0;
-    if (py_max >= SCREEN_H) py_max = SCREEN_H - 1;
-
-    for (int y = py_min; y <= py_max; y++) {
-        s_span_min[y] = 32000;
-        s_span_max[y] = -32000;
-    }
-
-    int prev = count - 1;
-    for (int i = 0; i < count; i++) {
-        raster_edge_fast(pts[prev].x, pts[prev].y, pts[i].x, pts[i].y);
-        prev = i;
-    }
-
     u32 c = (u32)color;
     u32 c4 = c | (c << 8) | (c << 16) | (c << 24);
-    u8 *row = g_fb + py_min * SCREEN_W;
-    for (int y = py_min; y <= py_max; y++) {
-        int lx = s_span_min[y];
-        int rx = s_span_max[y];
-        if (lx <= rx) {
-            fill_span_fast((u16 *)row, lx, rx, c4);
+
+    if (py_min == py_max) {
+        fill_span_fast((u16 *)(g_fb + py_min * SCREEN_W), px_min, px_max, c4);
+        return;
+    }
+
+    int li = top, ri = top;
+    int l_next = (li == 0) ? (count - 1) : (li - 1);
+    int r_next = (ri + 1 == count) ? 0 : (ri + 1);
+    int l_end_y = pts[l_next].y;
+    int r_end_y = pts[r_next].y;
+
+    s32 lx_fp = (pts[li].x << 16) + 0x8000;
+    s32 rx_fp = (pts[ri].x << 16) + 0x8000;
+    s32 l_dx = fast_slope_fp(pts[l_next].x - pts[li].x, l_end_y - pts[li].y);
+    s32 r_dx = fast_slope_fp(pts[r_next].x - pts[ri].x, r_end_y - pts[ri].y);
+
+    int y = py_min;
+    int ye = py_max < SCREEN_H ? py_max : (SCREEN_H - 1);
+
+    for (int seg_guard = 0; seg_guard < (count + 4) && y <= ye; seg_guard++) {
+        int g = 0;
+        while (y >= l_end_y && y < py_max && ++g <= count) {
+            li = l_next;
+            l_next = (li == 0) ? (count - 1) : (li - 1);
+            l_end_y = pts[l_next].y;
+            lx_fp = (pts[li].x << 16) + 0x8000;
+            l_dx = fast_slope_fp(pts[l_next].x - pts[li].x, l_end_y - pts[li].y);
         }
-        row += SCREEN_W;
+        g = 0;
+        while (y >= r_end_y && y < py_max && ++g <= count) {
+            ri = r_next;
+            r_next = (ri + 1 == count) ? 0 : (ri + 1);
+            r_end_y = pts[r_next].y;
+            rx_fp = (pts[ri].x << 16) + 0x8000;
+            r_dx = fast_slope_fp(pts[r_next].x - pts[ri].x, r_end_y - pts[ri].y);
+        }
+
+        int seg_end = (l_end_y < r_end_y) ? l_end_y : r_end_y;
+        if (seg_end > ye) seg_end = ye;
+        if (seg_end < y) seg_end = y;
+
+        if (seg_end < 0) {
+            int skip = seg_end - y;
+            if (skip > 0) {
+                lx_fp += l_dx * skip;
+                rx_fp += r_dx * skip;
+                y = seg_end;
+            } else {
+                lx_fp += l_dx;
+                rx_fp += r_dx;
+                y++;
+            }
+            continue;
+        }
+
+        if (y < 0) {
+            int skip = -y;
+            lx_fp += l_dx * skip;
+            rx_fp += r_dx * skip;
+            y = 0;
+        }
+
+        int draw_end = (seg_end == ye) ? ye : (seg_end - 1);
+        if (draw_end >= y) {
+            int span_h = draw_end - y + 1;
+            emit_trap(g_fb + y * SCREEN_W, span_h, lx_fp, l_dx, rx_fp, r_dx, c4);
+            lx_fp += l_dx * span_h;
+            rx_fp += r_dx * span_h;
+            y = draw_end + 1;
+        }
+        if (seg_end == ye) break;
     }
 }
 
@@ -242,7 +282,7 @@ IWRAM_CODE void fb_fill_tri(int x0, int y0, int x1, int y1, int x2, int y2, u8 c
         }
         if (ye >= SCREEN_H) ye = SCREEN_H - 1;
         if (ye >= ys) {
-            fill_trap_arm(g_fb + ys * SCREEN_W, ye - ys + 1, xl, dxl, xr, dxr, c4);
+            emit_trap(g_fb + ys * SCREEN_W, ye - ys + 1, xl, dxl, xr, dxr, c4);
         }
     }
 
@@ -269,23 +309,16 @@ IWRAM_CODE void fb_fill_tri(int x0, int y0, int x1, int y1, int x2, int y2, u8 c
         }
         if (ye >= SCREEN_H) ye = SCREEN_H - 1;
         if (ye >= ys) {
-            fill_trap_arm(g_fb + ys * SCREEN_W, ye - ys + 1, xl, dxl, xr, dxr, c4);
+            emit_trap(g_fb + ys * SCREEN_W, ye - ys + 1, xl, dxl, xr, dxr, c4);
         }
     }
 }
 
 /*
- * Single-pass zero-overdraw radial wedge filler in ARM IWRAM!
+ * Single-pass zero-overdraw, zero-VRAM-read radial wedge filler in ARM IWRAM!
  * Replaces BOTH fb_clear() AND 3 giant offscreen triangle fills.
  * Every pixel of the 240x160 Mode 4 framebuffer is written EXACTLY ONCE.
  */
-typedef struct {
-    s32 x_fp;
-    s32 slope_fp;
-    u32 c4_left;
-    u32 c4_right;
-} WedgeRay;
-
 static inline u32 pack_c4(u8 col) {
     u32 c = (u32)col;
     return c | (c << 8) | (c << 16) | (c << 24);
@@ -351,62 +384,18 @@ IWRAM_CODE void fb_fill_radial_wedges(int cx, int cy, int sides,
     u32 c4_fallback = pack_c4(sector_cols[0]);
     int y_split = iclamp(cy, 0, SCREEN_H);
 
-    /* Upper half: y = 0 .. y_split - 1 (already bounds-clipped -> noclip span entry!) */
-    u8 *row = g_fb;
-    for (int y = 0; y < y_split; y++) {
-        int cur_x = 0;
-        u32 col4 = (n_up > 0) ? up[0].c4_left : c4_fallback;
-        for (int k = 0; k < n_up; k++) {
-            int rx = up[k].x_fp >> 16;
-            up[k].x_fp += up[k].slope_fp;
-            if (rx > cur_x) {
-                int ex = rx < SCREEN_W ? rx - 1 : SCREEN_W - 1;
-                if (ex >= cur_x) {
-                    fill_span_noclip_asm((u16 *)row, cur_x, ex, col4);
-                }
-                cur_x = rx;
-                if (cur_x >= SCREEN_W) {
-                    for (int m = k + 1; m < n_up; m++) up[m].x_fp += up[m].slope_fp;
-                    break;
-                }
-            }
-            col4 = up[k].c4_right;
-        }
-        if (cur_x < SCREEN_W) {
-            fill_span_noclip_asm((u16 *)row, cur_x, SCREEN_W - 1, col4);
-        }
-        row += SCREEN_W;
+    /* Upper half: y = 0 .. y_split - 1 (streaming zero-VRAM-read ARM kernel!) */
+    if (y_split > 0) {
+        fill_wedge_half_arm(g_fb, y_split, up, n_up, c4_fallback);
     }
 
     /* Lower half: y = y_split .. SCREEN_H - 1 */
-    if (y_split > cy) {
-        int skip = y_split - cy;
-        for (int k = 0; k < n_dn; k++) dn[k].x_fp += dn[k].slope_fp * skip;
-    }
-    row = g_fb + y_split * SCREEN_W;
-    for (int y = y_split; y < SCREEN_H; y++) {
-        int cur_x = 0;
-        u32 col4 = (n_dn > 0) ? dn[0].c4_left : c4_fallback;
-        for (int k = 0; k < n_dn; k++) {
-            int rx = dn[k].x_fp >> 16;
-            dn[k].x_fp += dn[k].slope_fp;
-            if (rx > cur_x) {
-                int ex = rx < SCREEN_W ? rx - 1 : SCREEN_W - 1;
-                if (ex >= cur_x) {
-                    fill_span_noclip_asm((u16 *)row, cur_x, ex, col4);
-                }
-                cur_x = rx;
-                if (cur_x >= SCREEN_W) {
-                    for (int m = k + 1; m < n_dn; m++) dn[m].x_fp += dn[m].slope_fp;
-                    break;
-                }
-            }
-            col4 = dn[k].c4_right;
+    if (y_split < SCREEN_H) {
+        if (y_split > cy) {
+            int skip = y_split - cy;
+            for (int k = 0; k < n_dn; k++) dn[k].x_fp += dn[k].slope_fp * skip;
         }
-        if (cur_x < SCREEN_W) {
-            fill_span_noclip_asm((u16 *)row, cur_x, SCREEN_W - 1, col4);
-        }
-        row += SCREEN_W;
+        fill_wedge_half_arm(g_fb + y_split * SCREEN_W, SCREEN_H - y_split, dn, n_dn, c4_fallback);
     }
 }
 
@@ -424,7 +413,7 @@ IWRAM_CODE void fb_fill_htrap(int y0, int y1, int lx0, int lx1, int rx0, int rx1
         y0 = 0;
     }
     if (y1 >= SCREEN_H) y1 = SCREEN_H - 1;
-    fill_trap_arm(g_fb + y0 * SCREEN_W, y1 - y0 + 1, lx_fp, l_dx, rx_fp, r_dx, pack_c4(color));
+    emit_trap(g_fb + y0 * SCREEN_W, y1 - y0 + 1, lx_fp, l_dx, rx_fp, r_dx, pack_c4(color));
 }
 
 /*
@@ -434,8 +423,8 @@ IWRAM_CODE void fb_fill_htrap(int y0, int y1, int lx0, int lx1, int rx0, int rx1
  * - Segment-based inner loop with ZERO per-scanline edge switching
  * - Half-pixel rounding (+0x8000) for crisp symmetric small shapes
  */
-static inline void fill_quad_inline(int x0, int y0, int x1, int y1,
-                                    int x2, int y2, int x3, int y3, u8 color) {
+static IWRAM_CODE void fill_quad_fast(int x0, int y0, int x1, int y1,
+                                      int x2, int y2, int x3, int y3, u8 color) {
     /* Quick bounding box reject */
     int py_min = y0, py_max = y0;
     if (y1 < py_min) py_min = y1; else if (y1 > py_max) py_max = y1;
@@ -465,9 +454,10 @@ static inline void fill_quad_inline(int x0, int y0, int x1, int y1,
     if (qy[2] < qy[top]) top = 2;
     if (qy[3] < qy[top]) top = 3;
 
+    /* Screen Y grows down: CW winding (0->1->2->3) puts +1 on the LEFT edge, +3 on the RIGHT! */
     int li = top, ri = top;
-    int l_next = (li + 3) & 3;
-    int r_next = (ri + 1) & 3;
+    int l_next = (li + 1) & 3;
+    int r_next = (ri + 3) & 3;
     int l_end_y = qy[l_next], r_end_y = qy[r_next];
 
     s32 lx_fp = (qx[li] << 16) + 0x8000;
@@ -481,14 +471,14 @@ static inline void fill_quad_inline(int x0, int y0, int x1, int y1,
     for (int seg_guard = 0; seg_guard < 8 && y <= ye; seg_guard++) {
         int g = 0;
         while (y >= l_end_y && y < py_max && ++g <= 4) {
-            li = l_next; l_next = (li + 3) & 3;
+            li = l_next; l_next = (li + 1) & 3;
             l_end_y = qy[l_next];
             lx_fp = (qx[li] << 16) + 0x8000;
             l_dx = fast_slope_fp(qx[l_next] - qx[li], l_end_y - qy[li]);
         }
         g = 0;
         while (y >= r_end_y && y < py_max && ++g <= 4) {
-            ri = r_next; r_next = (ri + 1) & 3;
+            ri = r_next; r_next = (ri + 3) & 3;
             r_end_y = qy[r_next];
             rx_fp = (qx[ri] << 16) + 0x8000;
             r_dx = fast_slope_fp(qx[r_next] - qx[ri], r_end_y - qy[ri]);
@@ -524,7 +514,7 @@ static inline void fill_quad_inline(int x0, int y0, int x1, int y1,
         int draw_end = (seg_end == ye) ? ye : (seg_end - 1);
         if (draw_end >= y) {
             int count = draw_end - y + 1;
-            fill_trap_arm(g_fb + y * SCREEN_W, count, lx_fp, l_dx, rx_fp, r_dx, c4);
+            emit_trap(g_fb + y * SCREEN_W, count, lx_fp, l_dx, rx_fp, r_dx, c4);
             lx_fp += l_dx * count;
             rx_fp += r_dx * count;
             y = draw_end + 1;
@@ -532,6 +522,8 @@ static inline void fill_quad_inline(int x0, int y0, int x1, int y1,
         if (seg_end == ye) break;
     }
 }
+
+#define fill_quad_inline fill_quad_fast
 
 IWRAM_CODE void fb_fill_quad(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3, u8 color) {
     fill_quad_inline(x0, y0, x1, y1, x2, y2, x3, y3, color);
@@ -572,12 +564,13 @@ IWRAM_CODE Pt2D cam3d_project(const Cam3D *cam, s32 wx_q4, s32 wy_q4) {
 /*
  * Pure ARM IWRAM batch wall renderer:
  * Projects and fills all active walls in ONE Thumb->ARM call with zero division!
- * Wall layout MUST match Wall in game.h (side, dist, width, active).
+ * Includes flat 2D fast path when sin_ty == 0 && sin_rx == 0 (Hexagonest / Ending!).
+ * Wall layout MUST match Wall in game.h (dist, width, side, active).
  */
 typedef struct {
-    s16 side;
     s32 dist;
     s32 width;
+    s16 side;
     u8  active;
 } WallPod;
 
@@ -586,29 +579,94 @@ IWRAM_CODE void fb_render_walls_3d(const Cam3D *cam, const void *walls_ptr, int 
                                    const s32 *dir_xo_q12, const s32 *dir_yo_q12,
                                    s32 inner_r_q4, int player_side, bool ending_mode) {
     const WallPod *walls = (const WallPod *)walls_ptr;
-
-    /* Precompute 3D-rotated ray basis vectors ONCE per side (eliminates 60% of projection math!) */
-    s32 rx_a[8], ry_a[8], rz_a[8];
-    s32 rx_b[8], ry_b[8], rz_b[8];
     const s32 cos_ty = cam->cos_ty, sin_ty = cam->sin_ty;
     const s32 cos_rx = cam->cos_rx, sin_rx = cam->sin_rx;
     const s32 cam_z = cam->cam_z;
     const s32 fov_x = cam->fov_x, fov_y = cam->fov_y;
     const int cx = cam->cx, cy = cam->cy;
 
+    /* Flat 2D fast path (zero per-vertex reciprocal lookup, zero Z rotation!) */
+    if (sin_ty == 0 && sin_rx == 0) {
+        s32 z = cam_z < 120 ? 120 : cam_z;
+        int zs = z, sh = 0;
+        while (zs > 512) { zs >>= 1; sh++; }
+        s32 rcp = (s32)g_rcp_lut[zs];
+        int pre_sh = 8 + sh; /* total shift = pre_sh + 20 = 28 + sh (matches 3D path!) */
+        s32 max_r_q4 = cam_z * 10;
+        /* Precompute scaled ray basis ONCE per side (12x overflow headroom in s32) */
+        s32 sx_a[8], sy_a[8], sx_b[8], sy_b[8];
+        for (int i = 0; i < sides; i++) {
+            sx_a[i] = (((dir_x_q12[i]  * fov_x) >> 4) * rcp) >> pre_sh;
+            sy_a[i] = (((dir_y_q12[i]  * fov_y) >> 4) * rcp) >> pre_sh;
+            sx_b[i] = (((dir_xo_q12[i] * fov_x) >> 4) * rcp) >> pre_sh;
+            sy_b[i] = (((dir_yo_q12[i] * fov_y) >> 4) * rcp) >> pre_sh;
+        }
+        const s32 h20 = 1 << 19;
+        for (int i = 0; i < max_walls; i++) {
+            const WallPod *w = &walls[i];
+            if (!w->active || w->side >= sides) continue;
+
+            s32 raw0, raw1;
+            if (ending_mode) {
+                if (w->dist > 3500) continue;
+                s32 out_dist = 3500 - w->dist;
+                raw1 = out_dist;
+                raw0 = (out_dist > w->width) ? (out_dist - w->width) : 0;
+                if (raw1 <= raw0) continue;
+            } else {
+                raw0 = w->dist;
+                if (raw0 < 0) raw0 = 0;
+                raw1 = raw0 + w->width;
+                if (raw1 <= raw0) continue;
+            }
+
+            s32 r0_q4 = inner_r_q4 + ((raw0 * 3277) >> 10);
+            if (r0_q4 > max_r_q4) continue;
+            s32 r1_q4 = inner_r_q4 + ((raw1 * 3277) >> 10);
+            if (r1_q4 > max_r_q4 + (48 << 4)) r1_q4 = max_r_q4 + (48 << 4);
+
+            int s0 = w->side;
+            int s1 = (s0 + 1 < sides) ? (s0 + 1) : 0;
+
+            Pt2D p0 = { (s16)(cx + ((r0_q4 * sx_a[s0] + h20) >> 20)), (s16)(cy + ((r0_q4 * sy_a[s0] + h20) >> 20)) };
+            Pt2D p1 = { (s16)(cx + ((r0_q4 * sx_b[s1] + h20) >> 20)), (s16)(cy + ((r0_q4 * sy_b[s1] + h20) >> 20)) };
+            if ((p0.x < 0 && p1.x < 0) || (p0.x >= SCREEN_W && p1.x >= SCREEN_W) ||
+                (p0.y < 0 && p1.y < 0) || (p0.y >= SCREEN_H && p1.y >= SCREEN_H)) {
+                continue;
+            }
+            Pt2D p2 = { (s16)(cx + ((r1_q4 * sx_b[s1] + h20) >> 20)), (s16)(cy + ((r1_q4 * sy_b[s1] + h20) >> 20)) };
+            Pt2D p3 = { (s16)(cx + ((r1_q4 * sx_a[s0] + h20) >> 20)), (s16)(cy + ((r1_q4 * sy_a[s0] + h20) >> 20)) };
+
+            u8 wcol;
+            if (ending_mode) {
+                wcol = (i & 1) ? COL_WALL_ODD : COL_WALL;
+            } else if (s0 == player_side) {
+                wcol = (i & 1) ? COL_WALL_HI_ODD : COL_WALL_HI;
+            } else {
+                wcol = (i & 1) ? COL_WALL_ODD : COL_WALL;
+            }
+            fill_quad_inline(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, wcol);
+        }
+        return;
+    }
+
+    /* Precompute 3D-rotated & pre-shifted ray basis vectors ONCE per side */
+    s32 rx_a[8], ry_a[8], rz_a[8];
+    s32 rx_b[8], ry_b[8], rz_b[8];
+
     for (int i = 0; i < sides; i++) {
         s32 dx = dir_x_q12[i], dy = dir_y_q12[i];
         s32 y1 = (dy * cos_ty) >> FX_SHIFT;
         s32 z1 = -((dy * sin_ty) >> FX_SHIFT);
-        rx_a[i] = ((dx * cos_rx + z1 * sin_rx) >> FX_SHIFT) * fov_x;
-        ry_a[i] = y1 * fov_y;
+        rx_a[i] = (((dx * cos_rx + z1 * sin_rx) >> FX_SHIFT) * fov_x) >> 4;
+        ry_a[i] = (y1 * fov_y) >> 4;
         rz_a[i] = (z1 * cos_rx - dx * sin_rx) >> FX_SHIFT;
 
         s32 dxo = dir_xo_q12[i], dyo = dir_yo_q12[i];
         s32 y1o = (dyo * cos_ty) >> FX_SHIFT;
         s32 z1o = -((dyo * sin_ty) >> FX_SHIFT);
-        rx_b[i] = ((dxo * cos_rx + z1o * sin_rx) >> FX_SHIFT) * fov_x;
-        ry_b[i] = y1o * fov_y;
+        rx_b[i] = (((dxo * cos_rx + z1o * sin_rx) >> FX_SHIFT) * fov_x) >> 4;
+        ry_b[i] = (y1o * fov_y) >> 4;
         rz_b[i] = (z1o * cos_rx - dxo * sin_rx) >> FX_SHIFT;
     }
 
@@ -620,8 +678,8 @@ IWRAM_CODE void fb_render_walls_3d(const Cam3D *cam, const void *walls_ptr, int 
         s32 _rcp = (s32)g_rcp_lut[_zs]; \
         int _shift = 16 + _sh; \
         s32 _half = 1 << (_shift - 1); \
-        s32 _nx = ((R_Q4) * ((RXF) >> 4)) >> 12; \
-        s32 _ny = ((R_Q4) * ((RYF) >> 4)) >> 12; \
+        s32 _nx = ((R_Q4) * (RXF)) >> 12; \
+        s32 _ny = ((R_Q4) * (RYF)) >> 12; \
         (OUT_PT).x = (s16)(cx + ((_nx * _rcp + _half) >> _shift)); \
         (OUT_PT).y = (s16)(cy + ((_ny * _rcp + _half) >> _shift)); \
     } while (0)

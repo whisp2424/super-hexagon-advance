@@ -18,11 +18,22 @@ IWRAM_BSS static s8 s_right_buf[AUDIO_RING_SLOTS][AUDIO_SAMPLES_PER_FRAME] ALIGN
 IWRAM_BSS static s8 s_sfx_tmp[AUDIO_SAMPLES_PER_FRAME] ALIGN(4);
 
 /* Hand-written ARM IWRAM 32-bit word audio kernels (src/span_arm.s) */
+extern void wait_cycles_arm(int loops);
 extern void copy_words_arm(u32 *dst, const u32 *src, int words);
 extern void copy_rev_words_arm(u32 *dst, const u32 *src_end, int words);
 extern void scale_words_arm(u32 *dst, const u32 *src, int words, int vol_q8);
 extern void mix_sfx2_arm(u32 *dst, const u32 *s0, const u32 *s1, int words);
 extern void mix_sfx2_vol_arm(u32 *dst, const u32 *s0, const u32 *s1, int words, int vol_q8);
+
+static inline u16 irq_save_disable(void) {
+    u16 ime = REG_IME;
+    REG_IME = 0;
+    return ime;
+}
+
+static inline void irq_restore(u16 ime) {
+    REG_IME = ime;
+}
 
 static int s_buf_idx = 0;
 static bool s_timer_started = false;
@@ -109,9 +120,9 @@ void audio_init(void) {
  */
 void audio_start_timer_synced(void) {
     if (s_timer_started) return;
-    /* Wait ~5000 cycles from VBlank start before priming FIFO + starting Timer 0 */
-    volatile int spin = 420;
-    while (spin-- > 0) {}
+    /* Wait ~5000 cycles from VBlank start before priming FIFO + starting Timer 0
+     * (~4 cycles/iter in zero-waitstate ARM IWRAM: 1250 * 4 = 5000 cycles exact) */
+    wait_cycles_arm(1250);
 
     REG_DMA1CNT = 0;
     REG_DMA1SAD = (u32)s_left_buf[0];
@@ -134,13 +145,16 @@ void audio_play_music(int track_num_1to5, u32 start_sample, bool loop) {
         return;
     }
 
+    u16 ime = irq_save_disable();
     s_music_playing = false;
 
     if (track_num_1to5 == 5) {
         /* Track 5 (Secret Ending) = 1.307s silence + stereo music3 streamed backwards! */
         AudioClip clip = audio_get_music(2); /* music3 */
         if (!clip.data || !clip.data_r || clip.len == 0) {
-            audio_stop_music();
+            s_music_fadein = 0;
+            s_music_fadeout = 0;
+            irq_restore(ime);
             return;
         }
         s_music_l = clip.data;
@@ -155,12 +169,15 @@ void audio_play_music(int track_num_1to5, u32 start_sample, bool loop) {
         s_music_fadein = 30;
         s_music_fadeout = 0;
         s_music_playing = true;
+        irq_restore(ime);
         return;
     }
 
     AudioClip clip = audio_get_music(track_num_1to5 - 1);
     if (!clip.data || !clip.data_r || clip.len == 0) {
-        audio_stop_music();
+        s_music_fadein = 0;
+        s_music_fadeout = 0;
+        irq_restore(ime);
         return;
     }
     s_music_l = clip.data;
@@ -177,19 +194,24 @@ void audio_play_music(int track_num_1to5, u32 start_sample, bool loop) {
     s_music_fadein = 30;
     s_music_fadeout = 0;
     s_music_playing = true;
+    irq_restore(ime);
 }
 
 void audio_stop_music(void) {
+    u16 ime = irq_save_disable();
     s_music_playing = false;
     s_music_fadein = 0;
     s_music_fadeout = 0;
+    irq_restore(ime);
 }
 
 void audio_fadeout_music(void) {
+    u16 ime = irq_save_disable();
     if (s_music_playing && s_music_fadeout == 0) {
         s_music_fadeout = 46;
         s_music_fadein = 0;
     }
+    irq_restore(ime);
 }
 
 void audio_set_music_volume(int vol_0to10) {
@@ -217,11 +239,12 @@ void audio_play_sfx_priority(SfxId id, int channel) {
     if (channel < 0 || channel > 1) channel = 0;
     AudioClip clip = audio_get_sfx((int)id);
     if (!clip.data || clip.len == 0) return;
-    s_voices[channel].active = 0;
+    u16 ime = irq_save_disable();
     s_voices[channel].data = clip.data;
     s_voices[channel].len = clip.len;
     s_voices[channel].pos = 0;
     s_voices[channel].active = 1;
+    irq_restore(ime);
 }
 
 void audio_play_sfx(SfxId id) {

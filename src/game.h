@@ -30,9 +30,9 @@ typedef enum {
 #define MAX_WALLS 96
 
 typedef struct {
-    s16 side;      /* 0..sides-1, or sentinel 20 (sides--), 21 (sides++), 22 (pull-back) */
     s32 dist;      /* raw integer (spawns at 4000 + offset; collision at 150) */
     s32 width;     /* raw integer thickness (standard wall = 200) */
+    s16 side;      /* 0..sides-1, or sentinel 20 (sides--), 21 (sides++), 22 (pull-back) */
     u8  active;
 } Wall;
 

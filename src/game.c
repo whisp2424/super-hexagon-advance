@@ -7,8 +7,8 @@
 #include "logo_data.h"
 #include "beat_data.h"
 
-/* Global wall pool */
-Wall g_walls[MAX_WALLS];
+/* Global wall pool in zero-waitstate IWRAM (96 * 12B = 1,152B) */
+IWRAM_BSS Wall g_walls[MAX_WALLS];
 
 /* Exact PC world coordinates (768x480 scaled 1/3 -> fov = 236 on 240x160 GBA!) */
 #define Q8(x)             ((s32)((x) * 256))
@@ -486,26 +486,26 @@ static void draw_trapezoid_banner(int cx, int y, int top_w, int bot_w, int h, u8
     int tl = cx - top_w / 2, tr = cx + top_w / 2;
     int bl = cx - bot_w / 2, br = cx + bot_w / 2;
     if (shadow_col != 0xFF) {
-        fb_fill_quad(tl + 2, y + 2, tr + 2, y + 2, br + 2, y + h + 2, bl + 2, y + h + 2, shadow_col);
+        fb_fill_htrap(y + 2, y + h + 2, tl + 2, bl + 2, tr + 2, br + 2, shadow_col);
     }
     if (border != fill) {
-        fb_fill_quad(tl - 2, y - 2, tr + 2, y - 2, br + 2, y + h + 2, bl - 2, y + h + 2, border);
+        fb_fill_htrap(y - 2, y + h + 2, tl - 2, bl - 2, tr + 2, br + 2, border);
     }
-    fb_fill_quad(tl, y, tr, y, br, y + h, bl, y + h, fill);
+    fb_fill_htrap(y, y + h, tl, bl, tr, br, fill);
 }
 
 static void draw_corner_tab_left(int w, int h, int slant, u8 fill, u8 border) {
     if (border != fill) {
-        fb_fill_quad(0, 0, w + 2, 0, w - slant + 2, h + 2, 0, h + 2, border);
+        fb_fill_htrap(0, h + 2, 0, 0, w + 2, w - slant + 2, border);
     }
-    fb_fill_quad(0, 0, w, 0, w - slant, h, 0, h, fill);
+    fb_fill_htrap(0, h, 0, 0, w, w - slant, fill);
 }
 
 static void draw_corner_tab_right(int w, int h, int slant, u8 fill, u8 border) {
     if (border != fill) {
-        fb_fill_quad(SCREEN_W - w - 2, 0, SCREEN_W, 0, SCREEN_W, h + 2, SCREEN_W - w + slant - 2, h + 2, border);
+        fb_fill_htrap(0, h + 2, SCREEN_W - w - 2, SCREEN_W - w + slant - 2, SCREEN_W - 1, SCREEN_W - 1, border);
     }
-    fb_fill_quad(SCREEN_W - w, 0, SCREEN_W, 0, SCREEN_W, h, SCREEN_W - w + slant, h, fill);
+    fb_fill_htrap(0, h, SCREEN_W - w, SCREEN_W - w + slant, SCREEN_W - 1, SCREEN_W - 1, fill);
 }
 
 /* Exact gameclass::drawlevel(cx, cy, rank, rot, r) with Q4 rounding for symmetric small shapes! */
@@ -2391,48 +2391,50 @@ void game_render(void) {
 
             /* Left slanted solid BLACK banner (top-right 122, bottom-right 144, y=50..102) */
             if (has_border) {
-                fb_fill_quad(-sx, 49, 123 - sx, 49, 146 - sx, 103, -sx, 103, COL_WALL);
+                fb_fill_htrap(49, 103, -sx, -sx, 123 - sx, 146 - sx, COL_WALL);
             }
-            fb_fill_quad(-sx, 50, 122 - sx, 50, 144 - sx, 102, -sx, 102, COL_BLACK);
+            fb_fill_htrap(50, 102, -sx, -sx, 122 - sx, 144 - sx, COL_BLACK);
 
-            /* Right STEPPED LAST box (shallow y=50..63 + deep y=50..70 for big seconds!) */
+            /* Right STEPPED LAST box (split cleanly y=50..63 + y=64..70, zero overdraw!) */
             char lsec[8], lsub[8];
             format_time_split(lsec, lsub, s_survive_frames);
             int lsec_w = fb_text_big_width(lsec);
             int ldeep_top = 216 - lsec_w - 7 + sx;
             int ldeep_bot = ldeep_top + 9;
+            int ldeep_mid = ldeep_top + 6;
             if (has_border) {
-                fb_fill_quad(135 + sx, 49, SCREEN_W + sx, 49, SCREEN_W + sx, 64, 141 + sx, 64, COL_WALL);
-                fb_fill_quad(ldeep_top - 1, 49, SCREEN_W + sx, 49, SCREEN_W + sx, 71, ldeep_bot - 1, 71, COL_WALL);
+                fb_fill_htrap(49, 64, 135 + sx, 141 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_WALL);
+                fb_fill_htrap(64, 71, ldeep_mid - 1, ldeep_bot - 1, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_WALL);
             }
-            fb_fill_quad(136 + sx, 50, SCREEN_W + sx, 50, SCREEN_W + sx, 63, 142 + sx, 63, COL_BLACK);
-            fb_fill_quad(ldeep_top, 50, SCREEN_W + sx, 50, SCREEN_W + sx, 70, ldeep_bot, 70, COL_BLACK);
+            fb_fill_htrap(50, 63, 136 + sx, 142 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_BLACK);
+            fb_fill_htrap(64, 70, ldeep_mid, ldeep_bot, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_BLACK);
 
-            /* Right lower BEST / NEW RECORD box */
+            /* Right lower BEST / NEW RECORD box (zero overdraw!) */
             char bsec[8], bsub[8];
             format_time_split(bsec, bsub, g_save.best_frames[s_stage]);
             int bsec_w = fb_text_big_width(bsec);
             if (s_new_best) {
                 if (has_border) {
-                    fb_fill_quad(147 + sx, 79, SCREEN_W + sx, 79, SCREEN_W + sx, 94, 153 + sx, 94, COL_WALL);
+                    fb_fill_htrap(79, 94, 147 + sx, 153 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_WALL);
                 }
-                fb_fill_quad(148 + sx, 80, SCREEN_W + sx, 80, SCREEN_W + sx, 93, 154 + sx, 93, COL_BLACK);
+                fb_fill_htrap(80, 93, 148 + sx, 154 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_BLACK);
             } else {
                 int bdeep_top = 216 - bsec_w - 7 + sx;
                 int bdeep_bot = bdeep_top + 9;
+                int bdeep_mid = bdeep_top + 6;
                 if (has_border) {
-                    fb_fill_quad(147 + sx, 79, SCREEN_W + sx, 79, SCREEN_W + sx, 94, 153 + sx, 94, COL_WALL);
-                    fb_fill_quad(bdeep_top - 1, 79, SCREEN_W + sx, 79, SCREEN_W + sx, 101, bdeep_bot - 1, 101, COL_WALL);
+                    fb_fill_htrap(79, 94, 147 + sx, 153 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_WALL);
+                    fb_fill_htrap(94, 101, bdeep_mid - 1, bdeep_bot - 1, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_WALL);
                 }
-                fb_fill_quad(148 + sx, 80, SCREEN_W + sx, 80, SCREEN_W + sx, 93, 154 + sx, 93, COL_BLACK);
-                fb_fill_quad(bdeep_top, 80, SCREEN_W + sx, 80, SCREEN_W + sx, 100, bdeep_bot, 100, COL_BLACK);
+                fb_fill_htrap(80, 93, 148 + sx, 154 + sx, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_BLACK);
+                fb_fill_htrap(94, 100, bdeep_mid, bdeep_bot, SCREEN_W - 1 + sx, SCREEN_W - 1 + sx, COL_BLACK);
             }
 
             /* Bottom center black trapezoid (flat bottom, slanted inward / \) */
             if (has_border) {
-                fb_fill_quad(63, 142 + sy, 177, 142 + sy, 186, SCREEN_H - 1 + sy, 54, SCREEN_H - 1 + sy, COL_WALL);
+                fb_fill_htrap(142 + sy, SCREEN_H - 1 + sy, 63, 54, 177, 186, COL_WALL);
             }
-            fb_fill_quad(64, 143 + sy, 176, 143 + sy, 184, SCREEN_H - 1 + sy, 56, SCREEN_H - 1 + sy, COL_BLACK);
+            fb_fill_htrap(143 + sy, SCREEN_H - 1 + sy, 64, 56, 176, 184, COL_BLACK);
 
             obj_text_set_palbank(0, rgb15(255, 255, 255), rgb15(0, 0, 0));
             obj_text_set_palbank(1, rgb15(215, 215, 215), rgb15(0, 0, 0));
