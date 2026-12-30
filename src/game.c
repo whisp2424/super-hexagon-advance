@@ -2111,8 +2111,8 @@ void game_render(void) {
                     fb_text_small(70, 69, "INFINITELIVES.NET", COL_HUD_BORDER, 1);
 
                     fb_text_small(10, 82, "PORT BY", COL_ACCENT, 1);
-                    fb_text_small(70, 80, "ETHAN LEE", COL_WHITE, 1);
-                    fb_text_small(70, 89, "GBA PORT - 2026", COL_HUD_BORDER, 1);
+                    fb_text_small(70, 80, "WHISP", COL_WHITE, 1);
+                    fb_text_small(70, 89, "WHISP.MOE", COL_HUD_BORDER, 1);
                 } else if (s_credits_page == 1) {
                     fb_text_small_center(CENTER_X, 20, "TESTING AND FEEDBACK BY", COL_ACCENT, 1);
                     for (int i = 0; i < 6; i++) {
@@ -2187,9 +2187,13 @@ void game_render(void) {
                 break;
             }
 
-            /* Main Title Screen: STATIONARY SUPER / HEXAGON logo (1 ARM IWRAM call!) */
-            fb_draw_rle_spans(36, 36, g_logo_super_spans, LOGO_SUPER_SPAN_COUNT, COL_WHITE);
-            fb_draw_rle_spans(62, 61, g_logo_hexagon_spans, LOGO_HEXAGON_SPAN_COUNT, COL_WHITE);
+            /* Main Title Screen: SUPER / HEXAGON + compact slanted white ADVANCE tag (Option D) */
+            fb_draw_rle_spans(36, 26, g_logo_super_spans, LOGO_SUPER_SPAN_COUNT, COL_WHITE);
+            fb_draw_rle_spans(62, 51, g_logo_hexagon_spans, LOGO_HEXAGON_SPAN_COUNT, COL_WHITE);
+            /* Compact slanted white GBA-style cutout badge with black drop shadow */
+            fb_fill_quad(141, 71, 206, 71, 204, 80, 139, 80, COL_BLACK);
+            fb_fill_quad(140, 70, 205, 70, 203, 79, 138, 79, COL_WHITE);
+            fb_draw_rle_spans(145, 72, g_logo_advance_spans, LOGO_ADVANCE_SPAN_COUNT, COL_BG_DARK);
 
             draw_arrow_button_left(14, 102, s_btn_left_press > 0, COL_HUD_BG, COL_HUD_BORDER, COL_BLACK, COL_BLACK);
             draw_trapezoid_banner(CENTER_X, 106, 108, 96, 16, COL_HUD_BG, COL_HUD_BORDER, 0xFF);
