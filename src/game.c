@@ -2628,13 +2628,15 @@ void game_render(void) {
                 fb_draw_poly_ring(poly_in, poly_out, 6, COL_BLACK, COL_WHITE, false);
 
                 if (s_ending_finale_state >= 2) {
+                    u16 blink_fg = ((s_frame_counter >> 2) & 1) ? rgb15(255, 255, 255) : rgb15(200, 200, 200);
                     obj_text_set_palbank(0, rgb15(255, 255, 255), rgb15(0, 0, 0));
-                    obj_text_set_palbank(1, rgb15(176, 176, 176), rgb15(0, 0, 0));
-                    fb_fill_rect(14, 60, 226, 98, COL_BLACK);
-                    obj_text_big_center(CENTER_X, 62, "CONGRATULATIONS", 0);
-                    obj_text_big_center(CENTER_X, 82, "GAME COMPLETE", 0);
+                    obj_text_set_palbank(1, blink_fg, rgb15(0, 0, 0));
+                    fb_fill_rect(0, 45, SCREEN_W - 1, 100, COL_BLACK);
+                    obj_text_big_center(CENTER_X, 54, "CONGRATULATIONS", 1);
+                    obj_text_big_center(CENTER_X, 76, "GAME COMPLETE", 0);
                     if (s_win_lockout_timer >= 60) {
-                        obj_text_small_center(CENTER_X, 144, "PRESS A TO CONTINUE", 1);
+                        fb_fill_htrap(143, SCREEN_H - 1, 52, 44, 188, 196, COL_BLACK);
+                        obj_text_small_center(CENTER_X, 148, "PRESS A TO CONTINUE", 0);
                     }
                 }
                 break;
