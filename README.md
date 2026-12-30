@@ -1,7 +1,14 @@
 <div align="center">
-  <img src="docs/logo.png" alt="Super Hexagon Advance" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.png" />
+    <img src="docs/logo-dark.png" alt="Super Hexagon Advance" width="420" />
+  </picture>
+  <br /><br />
   <p>A Game Boy Advance port of Terry Cavanagh's Super Hexagon. It includes all six stages, Hyper modes, the Secret Ending, the original stereo music, and the original voice clips. You build the ROM using files from your own copy of the game.</p>
 </div>
+
+---
 
 <p align="center">
   <img src="docs/screenshots.png" alt="Title, stage select, Hyper Hexagon gameplay, and game over screenshots" />

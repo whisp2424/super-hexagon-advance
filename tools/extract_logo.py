@@ -69,73 +69,10 @@ def emit_rle(name: str, im: Image.Image) -> list[str]:
     lines.append("};")
     return lines
 
-def render_advance_badge_text() -> Image.Image:
-    """Compact 5px-tall blocky uppercase ADVANCE matching bumpitup.ttf style."""
-    glyphs = {
-        "A": [
-            ".####.",
-            "#....#",
-            "######",
-            "#....#",
-            "#....#",
-        ],
-        "D": [
-            "#####.",
-            "#....#",
-            "#....#",
-            "#....#",
-            "#####.",
-        ],
-        "V": [
-            "#....#",
-            "#....#",
-            "#....#",
-            ".#..#.",
-            "..##..",
-        ],
-        "N": [
-            "#....#",
-            "##...#",
-            "#.#..#",
-            "#..###",
-            "#....#",
-        ],
-        "C": [
-            ".#####",
-            "#.....",
-            "#.....",
-            "#.....",
-            ".#####",
-        ],
-        "E": [
-            "######",
-            "#.....",
-            "#####.",
-            "#.....",
-            "######",
-        ],
-    }
-    word = "ADVANCE"
-    gap = 2
-    gw = 6
-    gh = 5
-    canvas = Image.new("L", (gw * len(word) + gap * (len(word) - 1), gh), 0)
-    ox = 0
-    for ch in word:
-        rows = glyphs[ch]
-        for y, row in enumerate(rows):
-            for x, px in enumerate(row):
-                if px == "#":
-                    canvas.putpixel((ox + x, y), 255)
-        ox += gw + gap
-    return canvas
-
-
 def main() -> None:
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     super_im = render_word("SUPER", 132, 23, spacing=3)
     hex_im = render_word("HEXAGON", 142, 16, spacing=3)
-    adv_im = render_advance_badge_text()
     lines = [
         "#ifndef LOGO_DATA_H",
         "#define LOGO_DATA_H",
@@ -146,11 +83,9 @@ def main() -> None:
     lines += emit_rle("LOGO_SUPER", super_im)
     lines.append("")
     lines += emit_rle("LOGO_HEXAGON", hex_im)
-    lines.append("")
-    lines += emit_rle("LOGO_ADVANCE", adv_im)
     lines += ["", "#endif", ""]
     OUT_PATH.write_text("\n".join(lines))
-    print(f"Wrote {OUT_PATH}: SUPER={super_im.size}, HEXAGON={hex_im.size}, ADVANCE={adv_im.size}")
+    print(f"Wrote {OUT_PATH}: SUPER={super_im.size}, HEXAGON={hex_im.size}")
 
 if __name__ == "__main__":
     main()
