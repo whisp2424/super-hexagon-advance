@@ -10,11 +10,7 @@
 
 ---
 
-<p align="center">
-  <video src="docs/trailer.mp4" controls playsinline width="720">
-    <a href="docs/trailer.mp4">Watch the 30-second gameplay trailer</a>
-  </video>
-</p>
+https://github.com/user-attachments/assets/b5717328-aab7-4fb8-9f5b-4c0ce2d3d860
 
 > [!WARNING]
 > **This port was built mostly with AI/LLMs.** Expect rough edges and small differences from the original game.
