@@ -11,7 +11,9 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots.png" alt="Title, stage select, Hyper Hexagon gameplay, and game over screenshots" />
+  <video src="docs/trailer.mp4" controls playsinline width="720">
+    <a href="docs/trailer.mp4">Watch the 30-second gameplay trailer</a>
+  </video>
 </p>
 
 > [!WARNING]
